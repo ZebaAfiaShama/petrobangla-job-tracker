@@ -19,6 +19,13 @@
   <div class="max-w-7xl mx-auto space-y-6">
 
     <!-- Top Profile & Recruitment Banner -->
+    <section aria-label="Study sync" class="flex flex-wrap items-center gap-3 rounded-xl border border-slate-800 bg-slate-900 p-3 text-xs">
+      <span class="font-semibold text-blue-300">Study sync</span>
+      <span role="status" id="sync-state" class="text-slate-300 break-all">Guest · saved in this browser</span>
+      <button id="sync-login" type="button" disabled class="ml-auto rounded-lg bg-blue-600 hover:bg-blue-500 px-3 py-2 font-semibold text-white">Sign in with Google</button>
+      <button id="sync-merge" type="button" hidden class="ml-auto rounded-lg bg-emerald-700 px-3 py-2 text-white">Import guest progress</button>
+      <button id="sync-logout" type="button" hidden class="rounded-lg bg-slate-800 px-3 py-2 text-white">Sign out</button>
+    </section>
     <header class="bg-[#0f172a] border border-slate-800 rounded-2xl p-6 shadow-xl relative overflow-hidden">
       <div class="absolute -top-12 -right-12 w-80 h-80 bg-blue-500/10 rounded-full blur-3xl pointer-events-none"></div>
       <div class="absolute -bottom-12 -left-12 w-80 h-80 bg-emerald-500/10 rounded-full blur-3xl pointer-events-none"></div>
@@ -1251,6 +1258,182 @@
   </dialog>
 
   <script>
+    const SYNC_CONFIG = {"apiKey":"AIzaSyBmTu10esQmO-9wHis3AVv6AnhPbxmawYc","projectId":"petrobangla-sync","authDomain":"petrobangla-sync.firebaseapp.com","appId":"1:610066794186:web:ba5927354fa986e0a75633","databaseURL":"https://petrobangla-sync-default-rtdb.asia-southeast1.firebasedatabase.app"};
+    const progress = (() => {
+      const $ = id => document.getElementById(id);
+      const daily = 'petro_daily_tasks_state', syllabus = 'petro_study_cbs', video = 'petro_video_position_v1:';
+      const login = $('sync-login'), logout = $('sync-logout'), merge = $('sync-merge'), info = $('sync-state');
+      let session = null, api, clockOffset = 0;
+      const guest = key => {
+        try { return localStorage.getItem(key); } catch { return null; }
+      };
+      function parse(value) {
+        try { return JSON.parse(value) || {}; } catch { return {}; }
+      }
+      const allowed = (key,v) =>
+        (/^d([1-9]|[12][0-9]|30)_(math|general|cse)$/.test(key) && ['done','missed'].includes(v)) ||
+        (/^s[0-9]{1,3}$/.test(key) && typeof v === 'boolean') ||
+        (/^v(math|puzzle)-[01][0-9]$/.test(key) && Number.isFinite(v) && v>=0 && v<86400);
+      const valid = (k,r) => r && Number.isSafeInteger(r.t) && r.t>0 && allowed(k,r.v);
+      function entries(key, value) {
+        if (key.startsWith(video)) return [['v'+key.slice(video.length,-4),Number(value)]];
+        return Object.entries(parse(value)).map(([k,v])=>[key===daily?k:'s'+k,v]);
+      }
+      function read(key) {
+        if (!session) return guest(key);
+        if (key.startsWith(video)) return session.data['v'+key.slice(video.length,-4)]?.v || 0;
+        const result = {};
+        for (const [k,r] of Object.entries(session.data)) {
+          if (key===daily && k.startsWith('d')) result[k]=r.v;
+          if (key===syllabus && k.startsWith('s')) result[k.slice(1)]=r.v;
+        }
+        return JSON.stringify(result);
+      }
+      function status(s) {
+        if (session!==s) return;
+        info.textContent = s.name+' · '+(s.error || (!s.online?'Offline · saved on this device':!s.loaded?'Loading progress…':Object.keys(s.pending).length?'Saving…':'Synced'));
+      }
+      function persist(s) {
+        try { localStorage.setItem(s.cache,JSON.stringify({data:s.data,pending:s.pending})); }
+        catch { s.error='Device storage unavailable'; }
+        status(s);
+      }
+      function refresh() {
+        renderDayDetails(currentSelectedDay);
+        renderCatchupQueue(); renderDayPills(); updateDailyOverallProgress();
+        loadSyllabusState();
+      }
+      async function flush(s=session) {
+        if(!s || session!==s || !s.online || !s.loaded || s.busy || !Object.keys(s.pending).length) return;
+        s.busy=true;
+        const batch={...s.pending};
+        try {
+          const result=await api.runTransaction(s.ref, current=>{
+            const next={...(current||{})};
+            for(const [k,r] of Object.entries(batch)) {
+              if (!valid(k,next[k]) || r.t>next[k].t) next[k]=r;
+            }
+            return next;
+          },{applyLocally:false});
+          if(session!==s) return;
+          const remote=result.snapshot.val()||{};
+          let redraw=false;
+          for(const [k,r] of Object.entries(batch)) if(s.pending[k]===r){
+            delete s.pending[k];
+            if(valid(k,remote[k]) && remote[k].t>=r.t){
+              if(remote[k].v!==r.v && k[0]!=='v') redraw=true;
+              s.data[k]=remote[k];
+            }
+          }
+          s.error=''; persist(s); if(redraw) refresh();
+        } catch {
+          s.error='Sync failed · retrying';status(s);
+        } finally {
+          s.busy=false;
+          if(session===s && Object.keys(s.pending).length) setTimeout(()=>flush(s),s.error?15000:300);
+        }
+      }
+      function set(s,k,v) {
+        if(!allowed(k,v) || s.data[k]?.v===v || (!s.data[k] && !v)) return;
+        s.data[k]=s.pending[k]={v,t:Math.max(Math.round(Date.now()+clockOffset),(s.data[k]?.t||0)+1)};
+      }
+      function write(key,value,immediate=true) {
+        if(!session){
+          try { if(value===null) localStorage.removeItem(key);
+          else localStorage.setItem(key,value); } catch { info.textContent='Guest · browser storage unavailable'; }
+          return;
+        }
+        const s=session;
+        for (const [k,v] of entries(key,value)) set(s,k,v);
+        persist(s);
+        if(immediate) flush(s);
+        else if(!s.timer) s.timer=setTimeout(()=>{s.timer=null;flush(s)},12000);
+      }
+      function guestEntries() {
+        const all=[...entries(daily,guest(daily)),...entries(syllabus,guest(syllabus))];
+        for(const type of ['math','puzzle']) for(let n=1;n<=10;n++){
+          const key=video+type+'-'+String(n).padStart(2,'0')+'.mp4';
+          all.push(...entries(key,guest(key)));
+        }
+        return all.filter(([k,v])=>v && allowed(k,v));
+      }
+      function receive(s,remote){
+        if(session!==s)return;
+        let changed=false;
+        for(const [k,r] of Object.entries(remote||{})){
+          if(!valid(k,r) || (s.data[k]?.t||0)>=r.t)continue;
+          if(k[0]!=='v') changed=true;
+          s.data[k]=r;
+          delete s.pending[k];
+        }
+        s.loaded=true;persist(s);if(changed)refresh();flush(s);
+        merge.hidden=!guestEntries().length || guest(s.cache+':imported')===JSON.stringify(guestEntries());
+      }
+      merge.onclick=async()=>{
+        const s=session;
+        if(!s?.loaded || !s.online)return;
+        if(!confirm('Copy this browser’s guest progress into '+s.name+'? Completed tasks, checked topics and the furthest video position will be kept. Guest data will remain on this device.'))return;
+        for(const [k,v] of guestEntries()){
+          const old=s.data[k]?.v;
+          if(old===undefined || v==='done' || v===true || (k[0]==='v' && v>old))set(s,k,v);
+        }
+        persist(s);refresh();flush(s);
+        try { localStorage.setItem(s.cache+':imported',JSON.stringify(guestEntries())); } catch {}
+        merge.hidden=true;
+      };
+      function switchUser(user) {
+        if((session?.uid||null)===(user?.uid||null))return;
+        if($('lesson-player').open)$('lesson-close').click();
+        if(session){
+          session.off?.();session.connection?.();clearTimeout(session.timer);
+          if(!Object.keys(session.pending).length)try{localStorage.removeItem(session.cache)}catch{}
+        }
+        session=null;merge.hidden=true;login.hidden=!!user;logout.hidden=!user;
+        if(!user){info.textContent='Guest · saved in this browser';refresh();return}
+        const cache='petro_sync_v1:'+user.uid;
+        const saved=parse(guest(cache));
+        const s=session={uid:user.uid,name:user.email||user.displayName||'Signed in',cache,data:{},pending:{},ref:api.ref(api.db,'progress/'+user.uid)};
+        for(const [k,r] of Object.entries(saved.data||{}))if(valid(k,r))s.data[k]=r;
+        for(const [k,r] of Object.entries(saved.pending||{}))if(valid(k,r))s.data[k]=s.pending[k]=r;
+        refresh();status(s);
+        s.connection=api.onValue(api.ref(api.db,'.info/connected'),snap=>{
+          if(session!==s)return;
+          s.online=!!snap.val();merge.disabled=!s.online;status(s);flush(s);
+        });
+        s.off=api.onValue(s.ref,snap=>receive(s,snap.val()),()=>{s.error='Sync unavailable · saved locally';status(s)});
+      }
+      async function init() {
+        try {
+          const root='https://www.gstatic.com/firebasejs/11.10.0/';
+          const [app,auth,db]=await Promise.all(['app','auth','database'].map(name=>import(root+'firebase-'+name+'.js')));
+          const project=app.initializeApp(SYNC_CONFIG, 'petrobangla-tracker');
+          const account=auth.getAuth(project);
+          api={...db,db:db.getDatabase(project)};
+          api.onValue(api.ref(api.db,'.info/serverTimeOffset'),snap=>{ clockOffset=Number(snap.val())||0; });
+          login.onclick=async()=>{
+            login.disabled=true;
+            try{
+              const provider=new auth.GoogleAuthProvider();
+              provider.setCustomParameters({prompt:'select_account'});
+              await auth.signInWithPopup(account,provider);
+            }catch(e){
+              info.textContent=e.code==='auth/popup-closed-by-user'?'Guest · saved in this browser':'Sign-in failed. Allow pop-ups and retry. '+(e.code||'');
+            }finally{login.disabled=false}
+          };
+          logout.onclick=async()=>{
+            if($('lesson-player').open)$('lesson-close').click();
+            const s=session;
+            if(s)await Promise.race([flush(s),new Promise(resolve=>setTimeout(resolve,3500))]);
+            if(s && Object.keys(s.pending).length && !confirm('Some changes are still on this device. Sign in here again to finish syncing. Sign out now?'))return;
+            await auth.signOut(account);
+          };
+          auth.onAuthStateChanged(account,user=>{switchUser(user);login.disabled=false;});
+        }catch{info.textContent='Guest · cloud service unavailable';login.disabled=true}
+      }
+      window.addEventListener('DOMContentLoaded',init);
+      return {read,write};
+    })();
+
     // Only load a recording after a viewer requests it.
     (() => {
       const dialog = document.getElementById('lesson-player');
@@ -1259,13 +1442,13 @@
       const jump = document.getElementById('lesson-jump');
       const restart = document.getElementById('lesson-restart');
       let key = '', ready = false, lastWrite = 0;
-      function savePosition() {
+      function savePosition(reason) {
         if (!ready || !key || media.readyState < 1 || media.error) return;
         const time = media.currentTime;
         if (!Number.isFinite(time)) return;
         try {
-          if (media.ended || time >= media.duration || time === 0) localStorage.removeItem(key);
-          else localStorage.setItem(key, String(time));
+          if (media.ended || time >= media.duration || time === 0) progress.write(key,null);
+          else progress.write(key, String(time), media.paused || media.seeking || reason !== 'tick');
           lastWrite = Date.now();
         } catch { /* Playback still works if browser storage is disabled. */ }
       }
@@ -1273,7 +1456,7 @@
         ready = false;
         key = 'petro_video_position_v1:' + url.split('/').pop();
         let saved = 0;
-        try { saved = Number(localStorage.getItem(key)); } catch {}
+        try { saved = Number(progress.read(key)); } catch {}
         restart.hidden = true;
         media.onloadedmetadata = () => {
           if (!dialog.open || media.currentSrc !== url) return;
@@ -1292,7 +1475,7 @@
         play();
       };
       media.ontimeupdate = () => {
-        if (Date.now() - lastWrite >= 3000) savePosition();
+        if (Date.now() - lastWrite >= 3000) savePosition('tick');
       };
       for (const event of ['pause', 'seeked', 'ended']) media.addEventListener(event, savePosition);
       window.addEventListener('pagehide', savePosition);
@@ -1386,7 +1569,7 @@
 
     // Load and Save Daily Tasks State (Done / Missed)
     function getDailyState() {
-      const raw = localStorage.getItem('petro_daily_tasks_state');
+      const raw = progress.read('petro_daily_tasks_state');
       return raw ? JSON.parse(raw) : {};
     }
 
@@ -1394,7 +1577,7 @@
       const state = getDailyState();
       const key = `d${day}_${slot}`;
       state[key] = status; // 'done' or 'missed'
-      localStorage.setItem('petro_daily_tasks_state', JSON.stringify(state));
+      progress.write('petro_daily_tasks_state', JSON.stringify(state));
       renderDayDetails(currentSelectedDay);
       renderCatchupQueue();
       renderDayPills();
@@ -1817,7 +2000,7 @@
         state[idx] = cb.checked;
         if (cb.checked) checked++;
       });
-      localStorage.setItem('petro_study_cbs', JSON.stringify(state));
+      progress.write('petro_study_cbs', JSON.stringify(state));
 
       const total = cbs.length;
       const pct = total > 0 ? Math.round((checked / total) * 100) : 0;
@@ -1830,7 +2013,8 @@
     }
 
     function loadSyllabusState() {
-      const raw = localStorage.getItem('petro_study_cbs');
+      document.querySelectorAll(".study-cb").forEach(cb=>cb.checked=false);
+      const raw = progress.read('petro_study_cbs');
       if (raw) {
         const state = JSON.parse(raw);
         const cbs = document.querySelectorAll('.study-cb');
@@ -1908,11 +2092,15 @@
       renderCustomJobs();
     }
 
+    function safeText(value) {
+      const node = document.createElement('span');
+      node.textContent = String(value);
+      return node.innerHTML.replaceAll('"','&quot;').replaceAll("'",'&#39;');
+    }
     function renderCustomJobs() {
       const container = document.getElementById('custom-jobs-grid');
       if (!container) return;
-      const jobs = getCustomJobs();
-
+      const jobs = getCustomJobs().map(job=>({...job,title:safeText(job.title),deadline:safeText(job.deadline),fee:job.fee?Number(job.fee):0,url:/^https?:\/\//i.test(job.url)?safeText(job.url):'',status:safeText(job.status),id:String(job.id).replace(/[^a-z0-9_-]/gi,'')}));
       if (jobs.length === 0) {
         container.innerHTML = `<div class="col-span-3 text-center p-8 bg-slate-900/40 rounded-xl border border-slate-800 text-xs text-slate-500">No extra jobs tracked. Click "Add Another Job" to monitor other applications!</div>`;
         return;
