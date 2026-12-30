@@ -12,6 +12,7 @@
     ::-webkit-scrollbar-thumb { background: #1e293b; border-radius: 4px; }
     ::-webkit-scrollbar-thumb:hover { background: #334155; }
     .badge-tag { @apply px-2.5 py-0.5 rounded-full text-xs font-semibold inline-flex items-center gap-1; }
+    #lesson-player::backdrop { background: rgba(2,6,23,.84); }
   </style>
 </head>
 <body class="bg-[#080c14] text-slate-100 antialiased p-3 md:p-8 min-h-screen">
@@ -1235,7 +1236,65 @@
   </div>
 
   <!-- SCRIPT FOR COMPLETE APPLICATION -->
+  <dialog id="lesson-player" aria-labelledby="lesson-title" style="width:min(94vw,920px);max-height:94dvh;margin:auto;padding:0;background:#0f172a;color:#f1f5f9;border:1px solid #334155;border-radius:16px;overflow:auto">
+    <div class="flex items-center justify-between gap-3 p-4">
+      <h2 id="lesson-title" class="text-sm font-semibold"></h2>
+      <button type="button" id="lesson-close" autofocus class="rounded-lg bg-slate-800 px-3 py-2 text-xs font-semibold hover:bg-slate-700">Close ✕</button>
+    </div>
+    <video id="lesson-media" controls playsinline preload="none" style="width:100%;display:block;max-height:68dvh;background:black;aspect-ratio:16/9"></video>
+    <div class="flex flex-wrap items-center justify-between gap-3 p-4 text-xs">
+      <span id="lesson-status" role="status" class="text-slate-300"></span>
+      <button id="lesson-jump" type="button" hidden class="rounded-md bg-blue-600 px-3 py-2 font-semibold hover:bg-blue-500"></button>
+      <a id="lesson-download" class="text-blue-300 hover:underline" download>Download MP4</a>
+    </div>
+  </dialog>
+
   <script>
+    // Only load a recording after a viewer requests it.
+    (() => {
+      const dialog = document.getElementById('lesson-player');
+      const media = document.getElementById('lesson-media');
+      const status = document.getElementById('lesson-status');
+      const jump = document.getElementById('lesson-jump');
+      const close = () => {
+        media.pause();
+        media.removeAttribute('src');
+        media.load();
+        dialog.close();
+      };
+      document.getElementById('lesson-close').onclick = close;
+      dialog.oncancel = event => { event.preventDefault(); close(); };
+      dialog.onclick = event => { if (event.target === dialog) close(); };
+      media.onplaying = () => { status.textContent = ''; };
+      media.onwaiting = () => { status.textContent = 'Buffering…'; };
+      media.onerror = () => {
+        if (dialog.open) status.textContent = 'Playback unavailable. Try the MP4 download.';
+      };
+      const play = () => media.play().catch(error => {
+        if (!dialog.open || error.name === 'AbortError') return;
+        status.textContent = error.name === 'NotAllowedError' ? 'Press Play to start.' : 'Playback unavailable. Try the MP4 download.';
+      });
+      document.addEventListener('click', event => {
+        const button = event.target.closest('button[data-lesson]');
+        if (!button) return;
+        const url = button.nextElementSibling.href;
+        const title = button.dataset.lesson;
+        document.getElementById('lesson-title').textContent = title;
+        document.getElementById('lesson-download').href = url;
+        const stamp = title.match(/\b(?:\d+:)?\d{1,2}:\d{2}$/);
+        jump.hidden = !stamp;
+        if (stamp) {
+          const seconds = stamp[0].split(':').reduce((a,b) => a*60 + Number(b), 0);
+          jump.textContent = 'Jump to ' + stamp[0];
+          jump.onclick = () => { media.currentTime = seconds; play(); };
+        } else jump.onclick = null;
+        status.textContent = 'Loading video…';
+        dialog.showModal();
+        media.src = url;
+        play();
+      });
+    })();
+
     // 30-DAY STEP-BY-STEP PLANNER DATA: 100% TAILORED FOR BUET CSE/IT RECRUITMENT
     const DAILY_PLAN = [
       // Phase 1: Days 1-10 (Foundations & BUET Math Formulas)
@@ -1353,6 +1412,7 @@
       const url = 'https://github.com/ZebaAfiaShama/petrobangla-job-tracker/releases/download/study-videos-v1/' + kind + '-' + id + '.mp4';
       return `<div class="flex flex-wrap items-center gap-2 mt-1 text-[11px] text-slate-400">
         <span>${title} · ${topic}</span>
+        <button type="button" data-lesson="${title} · ${topic}" aria-haspopup="dialog" aria-label="Watch Now · ${title}" class="rounded-md bg-blue-600 px-2.5 py-1 font-semibold text-white hover:bg-blue-500">▶ Watch Now</button>
         <a class="rounded-md bg-slate-800 px-2 py-1 font-semibold text-blue-300 hover:bg-slate-700" href="${url}" download aria-label="Download ${title} video">Download MP4 · ${sizes[number]} MiB</a>
       </div>`;
     }
