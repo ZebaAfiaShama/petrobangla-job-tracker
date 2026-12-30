@@ -1244,6 +1244,7 @@
     <video id="lesson-media" controls playsinline preload="none" style="width:100%;display:block;max-height:68dvh;background:black;aspect-ratio:16/9"></video>
     <div class="flex flex-wrap items-center justify-between gap-3 p-4 text-xs">
       <span id="lesson-status" role="status" class="text-slate-300"></span>
+      <button id="lesson-restart" type="button" hidden class="rounded-md bg-slate-800 px-3 py-2 font-semibold hover:bg-slate-700">Start over</button>
       <button id="lesson-jump" type="button" hidden class="rounded-md bg-blue-600 px-3 py-2 font-semibold hover:bg-blue-500"></button>
       <a id="lesson-download" class="text-blue-300 hover:underline" download>Download MP4</a>
     </div>
@@ -1256,7 +1257,51 @@
       const media = document.getElementById('lesson-media');
       const status = document.getElementById('lesson-status');
       const jump = document.getElementById('lesson-jump');
+      const restart = document.getElementById('lesson-restart');
+      let key = '', ready = false, lastWrite = 0;
+      function savePosition() {
+        if (!ready || !key || media.readyState < 1 || media.error) return;
+        const time = media.currentTime;
+        if (!Number.isFinite(time)) return;
+        try {
+          if (media.ended || time >= media.duration || time === 0) localStorage.removeItem(key);
+          else localStorage.setItem(key, String(time));
+          lastWrite = Date.now();
+        } catch { /* Playback still works if browser storage is disabled. */ }
+      }
+      function prepareVideo(url) {
+        ready = false;
+        key = 'petro_video_position_v1:' + url.split('/').pop();
+        let saved = 0;
+        try { saved = Number(localStorage.getItem(key)); } catch {}
+        restart.hidden = true;
+        media.onloadedmetadata = () => {
+          if (!dialog.open || media.currentSrc !== url) return;
+          if (saved > 0 && saved < media.duration && !media.currentTime) {
+            media.currentTime = saved;
+            restart.hidden = false;
+          }
+          ready = true;
+          lastWrite = Date.now();
+        };
+      }
+      restart.onclick = () => {
+        media.currentTime = 0;
+        restart.hidden = true;
+        savePosition();
+        play();
+      };
+      media.ontimeupdate = () => {
+        if (Date.now() - lastWrite >= 3000) savePosition();
+      };
+      for (const event of ['pause', 'seeked', 'ended']) media.addEventListener(event, savePosition);
+      window.addEventListener('pagehide', savePosition);
+      document.addEventListener('visibilitychange', () => { if (document.hidden) savePosition(); });
       const close = () => {
+        savePosition();
+        ready = false;
+        key = '';
+        media.onloadedmetadata = null;
         media.pause();
         media.removeAttribute('src');
         media.load();
@@ -1290,6 +1335,7 @@
         } else jump.onclick = null;
         status.textContent = 'Loading video…';
         dialog.showModal();
+        prepareVideo(url);
         media.src = url;
         play();
       });
